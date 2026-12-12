@@ -2987,6 +2987,8 @@ static int mxl371x_apply_config(struct phy_device *phydev)
 	mutex_lock(&priv->cfg_lock);
 	ret = mxl371x_pack_payloads(&priv->cfg_blobs, priv->cfg_guid_hi,
 				    priv->cfg_guid_lo, pl);
+	/* The privacy setting the chip is about to run with. */
+	priv->security_enabled = priv->clink_cfg[MXL_CLINK_OFF_SECMODE] != 0;
 	mutex_unlock(&priv->cfg_lock);
 	if (ret) {
 		dev_warn(dev, "MoCA config blobs malformed (%d)\n", ret);
