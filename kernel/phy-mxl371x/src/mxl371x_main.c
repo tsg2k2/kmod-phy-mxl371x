@@ -2353,9 +2353,11 @@ static ssize_t moca_cfg_sapm_profile_show(struct device *dev,
 static DEVICE_ATTR_RW(moca_cfg_sapm_profile);
 
 /*
- * Frames the SoC dropped on its Ethernet side, on the way to the host.  It says
- * where they went missing, not why: coax errors and a burst too large for the
- * host link both end here.
+ * Frames the SoC lost on coax receive: PDUs that failed their CRC.  GetEphyStats
+ * word 10 moves with the "Rx PDU CRC failures" counter of GetEcbStats and with
+ * the RX data bad count of GetNetInfo.  A link with too little SNR (power
+ * control backing the sender off on a short coax, for one) shows up here.  The
+ * attribute keeps its old name for the tools that already read it.
  */
 #define MXL_MOCA_CMD_GET_EPHY_STATS	0x1010013
 #define MXL_EPHY_STATS_WORDS		14
