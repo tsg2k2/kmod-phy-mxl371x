@@ -51,22 +51,16 @@ This driver provides basic support for MaxLinear's MXL371x MoCA 2.5 PHY. It hand
 ## Requirements
 
 ### Kernel Version
-- Linux 5.10 or newer (tested on 6.12+)
+- Tested on Linux 6.12 and 6.18
 - CONFIG_PHYLIB enabled
 - CONFIG_HWMON enabled
 
 ### Firmware Files
-Required firmware must be placed in `/lib/firmware/`:
-
-**For MXL3710/MXL3711 (Leucadia):**
-```
-/lib/firmware/ccpu.elf.leucadia
-```
-
-**For older Cardiff chips:**
-```
-/lib/firmware/ccpu.elf.cardiff
-```
+The driver loads `/lib/firmware/ccpu.elf.leucadia` (MXL3710/MXL3711, Leucadia) and the board's
+MoCA config blobs from `/lib/firmware/`. They are not GPL and are not in this repository: the
+`mxl-firmware` and `mxl-firmware-verizon-cr1000a` packages download them from
+[mxl371x-firmware](https://github.com/tsg2k2/mxl371x-firmware), whose README says where they
+come from. There is no firmware for the older Cardiff (MXL370x) chips.
 
 ## Building
 
@@ -113,13 +107,16 @@ lsmod | grep mxl371x
 # Check kernel messages
 dmesg | grep mxl371x
 
-# Example output (cold boot):
-# [    3.234567] mxl371x 90000:0f: Leucadia Device 0x3711 Rev 0x0001
-# [    3.345678] mxl371x 90000:0f: Loading firmware ccpu.elf.leucadia...
-# [   13.456789] mxl371x 90000:0f: Firmware started successfully
-# [   13.567890] mxl371x 90000:0f: Generated MoCA GUID: 02:24:3e:a7:5f:3c
-# [   13.678901] mxl371x 90000:0f: Configured HSGMII @ 2500Mbps
-# [   13.789012] mxl371x 90000:0f: MoCA PHY initialized (cold boot, MoCA v2.5, 2500Mbps)
+# Example output (CR1000A, cold boot; timestamps omitted):
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: Product Family ID: 0x00003710
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: Loading firmware ccpu.elf.leucadia...
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: Firmware upload complete
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: Firmware started (mailbox 0x55667788)
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: MoCA firmware version: 1.18.16
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: MoCA GUID from device tree: 02:24:3e:a7:5f:3c
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: MoCA system started
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: Using HSGMII mode from device tree (2500Mbps)
+# MaxLinear MXL3711 MoCA 2.5 90000.mdio-1:0f: MoCA PHY initialized (cold boot, MoCA v2.5, 2500Mbps)
 ```
 
 ### Read MoCA Status
