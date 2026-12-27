@@ -14,6 +14,7 @@
 #include <linux/of.h>
 #include <linux/of_net.h>
 #include <linux/nvmem-consumer.h>
+#include <linux/property.h>
 #include <linux/netdevice.h>
 #include <linux/etherdevice.h>
 #include <linux/ethtool.h>
@@ -450,6 +451,7 @@ struct mxl371x_priv {
 
 	struct delayed_work stats_poll;
 	struct device *hwmon_dev;
+	const char *label;		/* the board's name for the port, or NULL */
 };
 
 static int mxl371x_read_page(struct phy_device *phydev)
@@ -1114,11 +1116,12 @@ static int mxl371x_hwmon_read_string(struct device *dev,
 				     u32 attr, int channel, const char **str)
 {
 	struct phy_device *phydev = dev_get_drvdata(dev);
+	struct mxl371x_priv *priv = phydev->priv;
 
 	if (type != hwmon_temp || attr != hwmon_temp_label)
 		return -EOPNOTSUPP;
 
-	*str = phydev->label;
+	*str = priv->label;
 	return 0;
 }
 
@@ -1127,13 +1130,14 @@ static umode_t mxl371x_hwmon_is_visible(const void *data,
 					u32 attr, int channel)
 {
 	const struct phy_device *phydev = data;
+	const struct mxl371x_priv *priv = phydev->priv;
 
 	if (type != hwmon_temp)
 		return 0;
 
 	switch (attr) {
 	case hwmon_temp_label:
-		return phydev->label ? 0444 : 0;
+		return priv->label ? 0444 : 0;
 	case hwmon_temp_input:
 		return 0444;
 	default:
@@ -3630,6 +3634,10 @@ static int mxl371x_probe(struct phy_device *phydev)
 
 	phydev->priv = priv;
 	priv->phydev = phydev;
+	/* The PHY node's "label" names the hwmon sensor, when there is one. */
+	if (device_property_read_string(&phydev->mdio.dev, "label",
+					&priv->label))
+		priv->label = NULL;
 	mutex_init(&priv->mbox_lock);
 	mutex_init(&priv->cfg_lock);
 	mutex_init(&priv->apply_lock);
