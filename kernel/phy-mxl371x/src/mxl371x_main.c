@@ -1445,8 +1445,8 @@ static DEVICE_ATTR_WO(moca_node_reset);
  * 32-bit words; first word is the command id, the rest are the request payload)
  * to issue a SoC command; read back "<resp_bytes> <w0> <w1> ..." with the
  * response words.  Requests are limited to MXL_MOCA_CMD_REQ_WORDS, which leaves
- * out the few commands with longer payloads -- root only (the attribute is 0600
- * via DEVICE_ATTR_RW + the group).
+ * out the few commands with longer payloads.  Root only, to read as well: the
+ * last response stays here and can hold what moca_mps_privacy keeps to root.
  */
 static ssize_t moca_cmd_store(struct device *dev, struct device_attribute *attr,
 			      const char *buf, size_t count)
@@ -1510,7 +1510,7 @@ static ssize_t moca_cmd_show(struct device *dev, struct device_attribute *attr,
 	len += sprintf(buf + len, "\n");
 	return len;
 }
-static DEVICE_ATTR_RW(moca_cmd);
+static DEVICE_ATTR_ADMIN_RW(moca_cmd);
 
 static ssize_t moca_node_id_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
