@@ -411,6 +411,7 @@ struct mxl371x_priv {
 	struct work_struct fw_work;
 	bool warm_boot;
 	bool bringup_done;		/* fw_work has run: the status poll may */
+	bool suspended;			/* poll and recovery are disabled */
 	bool fw_missing;		/* no firmware file: retrying is pointless */
 	bool security_enabled;
 	const char *fw_name;
@@ -3722,10 +3723,18 @@ static void mxl371x_remove(struct phy_device *phydev)
 {
 	struct mxl371x_priv *priv = phydev->priv;
 
-	cancel_work_sync(&priv->fw_work);
-	cancel_delayed_work_sync(&priv->recover_work);
-	cancel_delayed_work_sync(&priv->stats_poll);
+	/*
+	 * The attributes first: a moca_cfg_apply write runs a re-init, which
+	 * starts the poll.  Then the work items, which start one another (the
+	 * poll schedules the recovery, the recovery and the bring-up schedule
+	 * the poll): a plain cancel of each in turn can leave one queued on
+	 * memory that is about to be freed, so disable them, which also
+	 * refuses any later queueing.
+	 */
 	sysfs_remove_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);
+	disable_work_sync(&priv->fw_work);
+	disable_delayed_work_sync(&priv->recover_work);
+	disable_delayed_work_sync(&priv->stats_poll);
 }
 
 static int mxl371x_read_status(struct phy_device *phydev)
@@ -3771,8 +3780,16 @@ static int mxl371x_suspend(struct phy_device *phydev)
 {
 	struct mxl371x_priv *priv = phydev->priv;
 
-	cancel_delayed_work_sync(&priv->recover_work);
-	cancel_delayed_work_sync(&priv->stats_poll);
+	/*
+	 * Disabled, not just cancelled: the poll and the recovery schedule one
+	 * another, and a re-init from sysfs or the end of the bring-up would
+	 * start the poll again while suspended.
+	 */
+	if (!priv->suspended) {
+		disable_delayed_work_sync(&priv->recover_work);
+		disable_delayed_work_sync(&priv->stats_poll);
+		priv->suspended = true;
+	}
 	return genphy_suspend(phydev);
 }
 
@@ -3790,6 +3807,11 @@ static int mxl371x_resume(struct phy_device *phydev)
 	 * is still bringing the SoC up: the poll must stay out of the mailbox
 	 * until that is done, and fw_work starts it then.
 	 */
+	if (priv->suspended) {
+		enable_delayed_work(&priv->recover_work);
+		enable_delayed_work(&priv->stats_poll);
+		priv->suspended = false;
+	}
 	if (priv->bringup_done)
 		schedule_delayed_work(&priv->stats_poll, HZ);
 	return genphy_resume(phydev);
