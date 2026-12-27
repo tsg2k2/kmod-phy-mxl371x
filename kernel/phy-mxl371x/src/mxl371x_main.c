@@ -1024,8 +1024,12 @@ static void mxl371x_stats_poll_work(struct work_struct *work)
 		else if (phydev->attached_dev)
 			mxl371x_update_stats(phydev);
 
-		/* Watchdog the SoC; the re-init restarts this poll. */
-		if (mxl371x_check_soc_health(phydev)) {
+		/*
+		 * Watchdog the SoC; the re-init restarts this poll.  Without
+		 * the config blobs there is no re-init, it would only fail
+		 * every minute with this poll stopped: keep polling instead.
+		 */
+		if (mxl371x_check_soc_health(phydev) && priv->cfg_ready) {
 			schedule_delayed_work(&priv->recover_work, 0);
 			return;
 		}
