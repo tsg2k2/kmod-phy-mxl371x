@@ -2881,16 +2881,19 @@ static int __mxl371x_mbox_cmd(struct phy_device *phydev, u16 cmd_id,
 		u32 n = min(words, rsp_max_words);
 
 		for (i = 0; i < n; i++) {
-			if (mxl371x_read_mem32(phydev,
-					       priv->mbox_rsp_start_addr + i * 4,
-					       &rsp[i]) < 0)
+			ret = mxl371x_read_mem32(phydev,
+						 priv->mbox_rsp_start_addr + i * 4,
+						 &rsp[i]);
+			if (ret < 0)
 				break;
 		}
 	}
 
 	/* Acknowledge by clearing the response-result word. */
 	mxl371x_write_mem32(phydev, priv->mbox_rsp_res_addr, 0);
-	return rsp_len;
+
+	/* A response read only in part is no response: callers go by the length. */
+	return ret < 0 ? ret : rsp_len;
 }
 
 /* Serialize whole mailbox transactions: the SoC has a single command slot. */
