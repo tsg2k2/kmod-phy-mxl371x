@@ -369,6 +369,21 @@ static int mxl371x_config_sgmii(struct phy_device *phydev);
 #define MOCA_SECURITY_STATUS_REG	0x0c100200
 #define MOCA_SECURITY_ENABLED		BIT(0)
 
+/*
+ * A value an attribute reads from the SoC, kept for a short while.  These
+ * attributes are world-readable (monitoring tools run unprivileged), and
+ * without this every read is one or more mailbox commands, as fast as any
+ * local user cares to read.
+ */
+struct mxl371x_cached {
+	unsigned long stamp;	/* jiffies of the read, 0 = never */
+	int err;		/* what the read returned, when it failed */
+};
+
+#define MXL_MOCA_ATTR_MAX_AGE	HZ
+#define MXL_MOCA_LQ_MAX_AGE	(3 * HZ)	/* up to 150 commands a read */
+#define MXL_MPS_REPORT_LEN	132
+
 struct mxl371x_priv {
 	struct phy_device *phydev;	/* back-pointer for the stats workqueue */
 	bool fw_loaded;
@@ -454,6 +469,16 @@ struct mxl371x_priv {
 		u64 rx_dropped;
 		u64 rx_errors;
 	} stats;
+
+	/* Attribute values read from the SoC on demand; attr_lock for all. */
+	struct mutex attr_lock;
+	struct mxl371x_cached drops_c, mps_state_c, mps_report_c, lq_c;
+	u64 drops;
+	u32 mps_state;
+	u32 mps_report_type;
+	u8 mps_report[MXL_MPS_REPORT_LEN];
+	char *lq_text;			/* PAGE_SIZE, the last moca_link_quality */
+	int lq_len;
 
 	struct delayed_work stats_poll;
 	struct device *hwmon_dev;
@@ -2386,6 +2411,18 @@ static DEVICE_ATTR_RW(moca_cfg_sapm_profile);
  * control backing the sender off on a short coax, for one) shows up here.  The
  * attribute keeps its old name for the tools that already read it.
  */
+static bool mxl371x_cached_fresh(const struct mxl371x_cached *c,
+				 unsigned long max_age)
+{
+	return c->stamp && time_before(jiffies, c->stamp + max_age);
+}
+
+static void mxl371x_cached_set(struct mxl371x_cached *c, int err)
+{
+	c->err = err;
+	c->stamp = jiffies | 1;
+}
+
 #define MXL_MOCA_CMD_GET_EPHY_STATS	0x1010013
 #define MXL_EPHY_STATS_WORDS		14
 #define MXL_EPHY_STATS_DROPS		10
@@ -2394,18 +2431,29 @@ static ssize_t moca_frame_drops_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
 	struct phy_device *phydev = to_phy_device(dev);
+	struct mxl371x_priv *priv = phydev->priv;
 	u32 rsp[MXL_EPHY_STATS_WORDS], req = 0;
+	u64 drops;
 	int ret;
 
-	ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_GET_EPHY_STATS & 0xffff,
-			       &req, sizeof(req), rsp, ARRAY_SIZE(rsp),
-			       MXL371X_MBOX_POLL_BOOT);
-	if (ret < 0)
-		return ret;
-	if (ret < sizeof(rsp))
-		return -EIO;
-	return sysfs_emit(buf, "%llu\n", (u64)rsp[MXL_EPHY_STATS_DROPS + 1] << 32 |
-			  rsp[MXL_EPHY_STATS_DROPS]);
+	mutex_lock(&priv->attr_lock);
+	if (!mxl371x_cached_fresh(&priv->drops_c, MXL_MOCA_ATTR_MAX_AGE)) {
+		ret = mxl371x_mbox_cmd(phydev,
+				       MXL_MOCA_CMD_GET_EPHY_STATS & 0xffff,
+				       &req, sizeof(req), rsp, ARRAY_SIZE(rsp),
+				       MXL371X_MBOX_POLL_BOOT);
+		if (ret >= 0 && ret < sizeof(rsp))
+			ret = -EIO;
+		if (ret >= 0)
+			priv->drops = (u64)rsp[MXL_EPHY_STATS_DROPS + 1] << 32 |
+				      rsp[MXL_EPHY_STATS_DROPS];
+		mxl371x_cached_set(&priv->drops_c, min(ret, 0));
+	}
+	ret = priv->drops_c.err;
+	drops = priv->drops;
+	mutex_unlock(&priv->attr_lock);
+
+	return ret ? ret : sysfs_emit(buf, "%llu\n", drops);
 }
 static DEVICE_ATTR_RO(moca_frame_drops);
 
@@ -2466,9 +2514,22 @@ static ssize_t moca_link_quality_show(struct device *dev,
 	if (priv->link_status != MOCA_LINK_UP)
 		return 0;
 
+	/* One reader at a time does the queries; the rest get its result. */
+	mutex_lock(&priv->attr_lock);
+	if (!priv->lq_text)
+		priv->lq_text = devm_kmalloc(dev, PAGE_SIZE, GFP_KERNEL);
+	if (priv->lq_text &&
+	    mxl371x_cached_fresh(&priv->lq_c, MXL_MOCA_LQ_MAX_AGE)) {
+		len = priv->lq_len;
+		memcpy(buf, priv->lq_text, len);
+		goto unlock;
+	}
+
 	rsp = kmalloc_array(MXL_MOCA_CMD_RSP_WORDS, sizeof(*rsp), GFP_KERNEL);
-	if (!rsp)
-		return -ENOMEM;
+	if (!rsp) {
+		len = -ENOMEM;
+		goto unlock;
+	}
 
 	ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_GET_M25_PHY_MISC & 0xffff,
 			       NULL, 0, rsp, MXL_MOCA_CMD_RSP_WORDS,
@@ -2529,6 +2590,13 @@ static ssize_t moca_link_quality_show(struct device *dev,
 	}
 
 	kfree(rsp);
+	if (priv->lq_text) {
+		memcpy(priv->lq_text, buf, len);
+		priv->lq_len = len;
+		mxl371x_cached_set(&priv->lq_c, 0);
+	}
+unlock:
+	mutex_unlock(&priv->attr_lock);
 	return len;
 }
 static DEVICE_ATTR_RO(moca_link_quality);
@@ -2551,7 +2619,6 @@ static DEVICE_ATTR_RO(moca_link_lost);
 #define MXL_MOCA_CMD_MPS_TRIGGER	0x1010090
 #define MXL_MOCA_CMD_MPS_REPORT		0x1010091
 #define MXL_MOCA_CMD_MPS_STATE		0x1010092
-#define MXL_MPS_REPORT_LEN		132
 #define MXL_MPS_OFF_VALID		0x04
 #define MXL_MPS_OFF_PAIRED		0x05
 #define MXL_MPS_OFF_PRIV_CHANGED	0x06
@@ -2568,11 +2635,19 @@ static ssize_t moca_mps_trigger_store(struct device *dev,
 		struct device_attribute *attr, const char *buf, size_t count)
 {
 	struct phy_device *phydev = to_phy_device(dev);
+	struct mxl371x_priv *priv = phydev->priv;
 	u32 rsp;
 	int ret;
 
 	ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_MPS_TRIGGER & 0xffff,
 			       NULL, 0, &rsp, 1, MXL371X_MBOX_POLL_BOOT);
+
+	/* The session changes the state and the report: read them afresh. */
+	mutex_lock(&priv->attr_lock);
+	priv->mps_state_c.stamp = 0;
+	priv->mps_report_c.stamp = 0;
+	mutex_unlock(&priv->attr_lock);
+
 	if (ret < 0)
 		return ret;
 	if (ret < sizeof(rsp))
@@ -2584,37 +2659,59 @@ static DEVICE_ATTR_WO(moca_mps_trigger);
 static ssize_t moca_mps_state_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
 {
+	struct phy_device *phydev = to_phy_device(dev);
+	struct mxl371x_priv *priv = phydev->priv;
 	u32 rsp;
 	int ret;
 
-	ret = mxl371x_mbox_cmd(to_phy_device(dev),
-			       MXL_MOCA_CMD_MPS_STATE & 0xffff, NULL, 0, &rsp, 1,
-			       MXL371X_MBOX_POLL_BOOT);
-	if (ret < 0)
-		return ret;
-	if (ret < sizeof(rsp))
-		return -EIO;
-	return sysfs_emit(buf, "%s\n", rsp ? "paired" : "unpaired");
+	mutex_lock(&priv->attr_lock);
+	if (!mxl371x_cached_fresh(&priv->mps_state_c, MXL_MOCA_ATTR_MAX_AGE)) {
+		ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_MPS_STATE & 0xffff,
+				       NULL, 0, &rsp, 1, MXL371X_MBOX_POLL_BOOT);
+		if (ret >= 0 && ret < sizeof(rsp))
+			ret = -EIO;
+		if (ret >= 0)
+			priv->mps_state = rsp;
+		mxl371x_cached_set(&priv->mps_state_c, min(ret, 0));
+	}
+	ret = priv->mps_state_c.err;
+	rsp = priv->mps_state;
+	mutex_unlock(&priv->attr_lock);
+
+	return ret ? ret : sysfs_emit(buf, "%s\n", rsp ? "paired" : "unpaired");
 }
 static DEVICE_ATTR_RO(moca_mps_state);
 
 /* Word 0 is a number; the rest is bytes, big-endian within each word. */
 static int mxl371x_mps_report(struct phy_device *phydev, u32 *type, u8 *b)
 {
+	struct mxl371x_priv *priv = phydev->priv;
 	u32 rsp[MXL_MPS_REPORT_LEN / 4];
 	int ret, i;
 
-	ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_MPS_REPORT & 0xffff,
-			       NULL, 0, rsp, ARRAY_SIZE(rsp),
-			       MXL371X_MBOX_POLL_BOOT);
-	if (ret < 0)
-		return ret;
-	if (ret < sizeof(rsp))
-		return -EIO;
-	*type = rsp[0];
-	for (i = 0; i < ARRAY_SIZE(rsp); i++)
-		put_unaligned_be32(rsp[i], b + i * 4);
-	return 0;
+	mutex_lock(&priv->attr_lock);
+	if (!mxl371x_cached_fresh(&priv->mps_report_c, MXL_MOCA_ATTR_MAX_AGE)) {
+		ret = mxl371x_mbox_cmd(phydev, MXL_MOCA_CMD_MPS_REPORT & 0xffff,
+				       NULL, 0, rsp, ARRAY_SIZE(rsp),
+				       MXL371X_MBOX_POLL_BOOT);
+		if (ret >= 0 && ret < sizeof(rsp))
+			ret = -EIO;
+		if (ret >= 0) {
+			priv->mps_report_type = rsp[0];
+			for (i = 0; i < ARRAY_SIZE(rsp); i++)
+				put_unaligned_be32(rsp[i],
+						   priv->mps_report + i * 4);
+		}
+		mxl371x_cached_set(&priv->mps_report_c, min(ret, 0));
+	}
+	ret = priv->mps_report_c.err;
+	if (!ret) {
+		*type = priv->mps_report_type;
+		memcpy(b, priv->mps_report, MXL_MPS_REPORT_LEN);
+	}
+	mutex_unlock(&priv->attr_lock);
+
+	return ret;
 }
 
 static ssize_t moca_mps_report_show(struct device *dev,
@@ -3751,6 +3848,7 @@ static int mxl371x_probe(struct phy_device *phydev)
 	mutex_init(&priv->cfg_lock);
 	mutex_init(&priv->apply_lock);
 	mutex_init(&priv->cmd_lock);
+	mutex_init(&priv->attr_lock);
 	INIT_DELAYED_WORK(&priv->stats_poll, mxl371x_stats_poll_work);
 	INIT_DELAYED_WORK(&priv->recover_work, mxl371x_recover_work);
 	INIT_WORK(&priv->fw_work, mxl371x_fw_work);
