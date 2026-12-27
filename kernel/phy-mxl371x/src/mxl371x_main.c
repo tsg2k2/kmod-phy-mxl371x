@@ -1189,7 +1189,11 @@ static int mxl371x_hwmon_init(struct phy_device *phydev)
 	return 0;
 }
 
-/* Check if firmware is already running (warm boot) */
+/*
+ * Did the SoC keep its firmware across our boot?  For the log only: the status
+ * word is not dependable, and a firmware we did not start has no mailbox we
+ * know the layout of, so it is loaded again in any case.
+ */
 static int mxl371x_check_firmware_running(struct phy_device *phydev)
 {
 	struct device *dev = &phydev->mdio.dev;
@@ -1203,7 +1207,7 @@ static int mxl371x_check_firmware_running(struct phy_device *phydev)
 	}
 
 	if (fw_status & MXL371X_FW_RUNNING) {
-		dev_info(dev, "Firmware already running (warm boot detected)\n");
+		dev_info(dev, "Firmware status reads running (warm boot)\n");
 		return 1;
 	}
 
@@ -3142,20 +3146,15 @@ static int mxl371x_load_firmware(struct phy_device *phydev, bool force)
 	int ret;
 
 	/*
-	 * Normally skip if the firmware is already loaded/running (warm boot).
-	 * A forced reload (live reconfiguration) bypasses both checks: it tears
-	 * the running firmware down and re-downloads so the new config applies.
+	 * Skip only a firmware this driver started and can talk to.  One that
+	 * was left running by a warm boot is loaded again: the mailbox layout
+	 * is published in the boot handshake alone, and without the mailbox
+	 * the config cannot be sent and the link would read down for good.
+	 * A forced reload (live reconfiguration) tears the running firmware
+	 * down and re-downloads so the new config applies.
 	 */
-	if (!force) {
-		if (priv->fw_loaded)
-			return 0;
-
-		if (mxl371x_check_firmware_running(phydev)) {
-			priv->fw_loaded = true;
-			dev_info(dev, "Skipping firmware load (already running)\n");
-			return 0;
-		}
-	}
+	if (!force && priv->fw_loaded && priv->mbox_ready)
+		return 0;
 
 	dev_info(dev, "Loading firmware %s...\n", priv->fw_name);
 
@@ -3587,7 +3586,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 		dev_warn(dev, "MoCA config blobs not loaded; link will stay down\n");
 
 	/*
-	 * Load firmware (skipped if already running).  The boot path can
+	 * Load firmware.  The boot path can
 	 * occasionally fail to start the CPU: try a second time right away,
 	 * then leave it to the status poll, which retries through the re-init.
 	 * A failure here is not fatal: the SGMII/HSGMII backhaul link can still
@@ -3647,12 +3646,8 @@ static int mxl371x_config_init(struct phy_device *phydev)
 	if (ret < 0)
 		return ret;
 
-	/* Check if this is a warm boot */
+	/* Warm or cold boot, for the log; the firmware is loaded either way. */
 	priv->warm_boot = mxl371x_check_firmware_running(phydev);
-	if (priv->warm_boot) {
-		priv->fw_loaded = true;
-		dev_info(dev, "Warm boot detected, skipping firmware load\n");
-	}
 
 	/* Create sysfs attributes */
 	ret = sysfs_create_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);

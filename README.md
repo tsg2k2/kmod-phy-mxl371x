@@ -10,7 +10,7 @@ This driver provides basic support for MaxLinear's MXL371x MoCA 2.5 PHY. It hand
 
 ### Core Functionality
 - **Automatic PHY detection** via MDIO bus (OUI-based)
-- **Firmware loading** from `/lib/firmware/`
+  - Loaded at every boot, also when a warm boot left one running
   - Warm boot detection (skips reload if already running)
 - **SGMII/HSGMII support**
   - 1000 Mbps (SGMII) for MoCA 2.0
@@ -46,7 +46,6 @@ This driver provides basic support for MaxLinear's MXL371x MoCA 2.5 PHY. It hand
 
 ### Power Management
 - **Suspend/resume support**
-- **Warm boot optimization**
 
 ## Requirements
 
