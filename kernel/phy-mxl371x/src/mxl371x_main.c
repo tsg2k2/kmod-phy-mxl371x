@@ -412,6 +412,8 @@ struct mxl371x_priv {
 	bool warm_boot;
 	bool bringup_done;		/* fw_work has run: the status poll may */
 	bool suspended;			/* poll and recovery are disabled */
+	bool init_once;			/* sysfs group and hwmon exist */
+	bool brought_up;		/* fw_work has run at least once */
 	bool fw_missing;		/* no firmware file: retrying is pointless */
 	bool security_enabled;
 	const char *fw_name;
@@ -3600,9 +3602,29 @@ static void mxl371x_fw_work(struct work_struct *work)
 	struct mxl371x_priv *priv = container_of(work, struct mxl371x_priv, fw_work);
 	struct phy_device *phydev = priv->phydev;
 	struct device *dev = &phydev->mdio.dev;
+	bool again = priv->brought_up;
 	int ret, attempt;
+	u32 rsp[MXL_MOCA_SOC_STATUS_RSP_LEN / 4];
 
 	mutex_lock(&priv->apply_lock);
+
+	/*
+	 * Not the first time: phylib initialised the PHY again, after a
+	 * detach (which holds the SoC in reset, so the firmware is gone) or a
+	 * system resume (which does not).  Ask the firmware; if it answers
+	 * there is nothing to load, else start from scratch.
+	 */
+	if (again) {
+		cancel_delayed_work_sync(&priv->stats_poll);
+		if (mxl371x_mbox_cmd(phydev,
+				     MXL_MOCA_CMD_GET_SOC_STATUS & 0xffff,
+				     NULL, 0, rsp, ARRAY_SIZE(rsp),
+				     MXL371X_MBOX_POLL_STATUS) >=
+		    MXL_MOCA_SOC_STATUS_RSP_LEN)
+			goto host_if;
+		priv->fw_loaded = false;
+		mxl371x_mbox_down(priv);
+	}
 
 	/*
 	 * The config blobs first, whatever the SoC does below: a re-init needs
@@ -3621,7 +3643,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 	 * continue.  priv->fw_loaded reflects the real state.
 	 */
 	for (attempt = 0; attempt < 2; attempt++) {
-		ret = mxl371x_load_firmware(phydev, attempt > 0);
+		ret = mxl371x_load_firmware(phydev, again || attempt > 0);
 		if ((ret == 0 && priv->mbox_ready) || priv->fw_missing)
 			break;
 		dev_warn(dev, "Firmware start attempt %d failed (%d)\n",
@@ -3645,6 +3667,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 		mxl371x_read_moca_status(phydev);
 	}
 
+host_if:
 	/* Configure SGMII/HSGMII interface
 	 * Uses device tree phy-mode if set, otherwise detects from hardware */
 	ret = mxl371x_config_sgmii(phydev);
@@ -3652,6 +3675,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 		dev_err(dev, "SGMII configuration failed: %d\n", ret);
 
 	/* Start statistics polling */
+	priv->brought_up = true;
 	priv->bringup_done = true;
 	schedule_delayed_work(&priv->stats_poll, HZ);
 
@@ -3676,19 +3700,34 @@ static int mxl371x_config_init(struct phy_device *phydev)
 	/* Warm or cold boot, for the log; the firmware is loaded either way. */
 	priv->warm_boot = mxl371x_check_firmware_running(phydev);
 
-	/* Create sysfs attributes */
-	ret = sysfs_create_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);
-	if (ret < 0) {
-		dev_err(dev, "Failed to create sysfs attributes: %d\n", ret);
-		return ret;
+	/*
+	 * phylib calls config_init at every attach and on a system resume, not
+	 * once: the sysfs group and the hwmon device are made the first time
+	 * only.
+	 */
+	if (!priv->init_once) {
+		/* Create sysfs attributes */
+		ret = sysfs_create_group(&phydev->mdio.dev.kobj,
+					 &mxl371x_attr_group);
+		if (ret < 0) {
+			dev_err(dev, "Failed to create sysfs attributes: %d\n",
+				ret);
+			return ret;
+		}
+		priv->init_once = true;
+
+		/* Initialize hwmon temperature sensor */
+		ret = mxl371x_hwmon_init(phydev);
+		if (ret < 0)
+			dev_warn(dev, "Failed to init hwmon: %d\n", ret);
 	}
 
-	/* Initialize hwmon temperature sensor */
-	ret = mxl371x_hwmon_init(phydev);
-	if (ret < 0)
-		dev_warn(dev, "Failed to init hwmon: %d\n", ret);
-
-	/* the firmware upload and the rest of the bring-up go on in the background */
+	/*
+	 * The firmware upload and the rest of the bring-up go on in the
+	 * background; the resume that follows must not start the poll before
+	 * that is done.
+	 */
+	priv->bringup_done = false;
 	schedule_work(&priv->fw_work);
 
 	return 0;
@@ -3731,7 +3770,8 @@ static void mxl371x_remove(struct phy_device *phydev)
 	 * memory that is about to be freed, so disable them, which also
 	 * refuses any later queueing.
 	 */
-	sysfs_remove_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);
+	if (priv->init_once)
+		sysfs_remove_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);
 	disable_work_sync(&priv->fw_work);
 	disable_delayed_work_sync(&priv->recover_work);
 	disable_delayed_work_sync(&priv->stats_poll);
