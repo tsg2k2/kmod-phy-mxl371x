@@ -286,6 +286,7 @@
 
 /* Apply staged config by re-initialising the SoC (defined after load_firmware). */
 static int mxl371x_reinit(struct phy_device *phydev);
+static int mxl371x_config_sgmii(struct phy_device *phydev);
 
 /*
  * MDIO indirect SoC-memory access window (Clause-22 registers):
@@ -3428,6 +3429,14 @@ static int mxl371x_reinit(struct phy_device *phydev)
 		mxl371x_read_moca_status(phydev);
 
 out:
+	/*
+	 * The SoC was reset as at boot, and the boot path sets the host
+	 * interface mode up after that reset: do the same.  Nothing is written
+	 * when the mode register kept its value.
+	 */
+	if (mxl371x_config_sgmii(phydev) < 0)
+		dev_err(dev, "SGMII configuration failed after the re-init\n");
+
 	schedule_delayed_work(&priv->stats_poll, HZ);
 	mutex_unlock(&priv->apply_lock);
 	return ret;
