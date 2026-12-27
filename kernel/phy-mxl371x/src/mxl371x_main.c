@@ -409,6 +409,7 @@ struct mxl371x_priv {
 	/* firmware upload + boot config, off the probe path (~10 s over MDIO) */
 	struct work_struct fw_work;
 	bool warm_boot;
+	bool bringup_done;		/* fw_work has run: the status poll may */
 	bool security_enabled;
 	const char *fw_name;
 	char soc_version[64];
@@ -3595,6 +3596,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 		dev_err(dev, "SGMII configuration failed: %d\n", ret);
 
 	/* Start statistics polling */
+	priv->bringup_done = true;
 	schedule_delayed_work(&priv->stats_poll, HZ);
 
 	dev_info(dev, "MoCA PHY initialized (%s boot, MoCA v%u.%u, %uMbps)\n",
@@ -3732,8 +3734,13 @@ static int mxl371x_resume(struct phy_device *phydev)
 	 * running across it -- so fw_loaded must NOT be cleared here.  Clearing
 	 * it (and never reloading, since config_init does not re-run on resume)
 	 * silently wedged the status poll after the first phylink resume.
+	 *
+	 * phylib also resumes the PHY right after config_init, while fw_work
+	 * is still bringing the SoC up: the poll must stay out of the mailbox
+	 * until that is done, and fw_work starts it then.
 	 */
-	schedule_delayed_work(&priv->stats_poll, HZ);
+	if (priv->bringup_done)
+		schedule_delayed_work(&priv->stats_poll, HZ);
 	return genphy_resume(phydev);
 }
 
