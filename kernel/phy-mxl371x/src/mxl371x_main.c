@@ -3089,6 +3089,15 @@ static int mxl371x_send_config(struct phy_device *phydev)
 		}
 		blob[i]->len = fws[i]->size;
 	}
+	/*
+	 * The moca_cfg_* attributes index the copies at fixed offsets once
+	 * cfg_ready is set, so a short blob must never get that far.
+	 */
+	if (!mxl371x_blobs_valid(&priv->cfg_blobs)) {
+		dev_warn(dev, "MoCA config blobs malformed (too short)\n");
+		ret = -EINVAL;
+		goto release;
+	}
 	/* clink is the editable blob; keep a writable handle to its copy. */
 	priv->clink_cfg = (u8 *)priv->cfg_blobs.clink.data;
 
@@ -3098,8 +3107,15 @@ static int mxl371x_send_config(struct phy_device *phydev)
 	ret = mxl371x_apply_config(phydev);
 
 release:
-	for (i = 0; i < ARRAY_SIZE(mxl371x_blob_names); i++)
+	for (i = 0; i < ARRAY_SIZE(mxl371x_blob_names); i++) {
 		release_firmware(fws[i]);
+		/* No config without all of them: drop the copies made so far. */
+		if (!priv->cfg_ready) {
+			devm_kfree(dev, blob[i]->data);
+			blob[i]->data = NULL;
+			blob[i]->len = 0;
+		}
+	}
 	return ret;
 }
 

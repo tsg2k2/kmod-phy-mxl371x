@@ -44,6 +44,12 @@ struct mxl371x_payloads {
 };
 
 /*
+ * True when every blob is at least as long as the fields the packer and the
+ * moca_cfg_* attributes read from it or write to it.
+ */
+bool mxl371x_blobs_valid(const struct mxl371x_cfg_blobs *blobs);
+
+/*
  * Serialize all four payloads from @blobs into @out.  @guid_hi/@guid_lo are the
  * device MoCA GUID words, packed big-endian into InitParamV2 (word 5/6).
  * Returns 0 on success, -EINVAL if any blob is shorter than the fields read

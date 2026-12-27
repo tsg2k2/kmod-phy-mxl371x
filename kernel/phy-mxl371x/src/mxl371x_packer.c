@@ -238,7 +238,7 @@ static void build_v25(struct packer *pk)
 	for (i = 0x34c; i < 0x36c; i += 2) CSWAP(i);
 }
 
-static bool blob_ok(const struct mxl371x_cfg_blobs *b)
+bool mxl371x_blobs_valid(const struct mxl371x_cfg_blobs *b)
 {
 	return b->clink.len >= MXL_CLINK_MIN &&
 	       b->mcast.len >= MXL_MCAST_MIN &&
@@ -255,7 +255,7 @@ int mxl371x_pack_payloads(const struct mxl371x_cfg_blobs *blobs,
 {
 	struct packer pk = { .b = blobs };
 
-	if (!blob_ok(blobs))
+	if (!mxl371x_blobs_valid(blobs))
 		return -EINVAL;
 
 	memset(out, 0, sizeof(*out));
