@@ -2935,6 +2935,19 @@ static int mxl371x_mbox_cmd(struct phy_device *phydev, u16 cmd_id,
 }
 
 /*
+ * Take the mailbox away before the SoC is reset.  A command in flight keeps
+ * reading and clearing its response word, which lies in the window the
+ * firmware is then uploaded to: wait for it to finish, and have every later
+ * one fail until the new firmware has published its mailbox.
+ */
+static void mxl371x_mbox_down(struct mxl371x_priv *priv)
+{
+	mutex_lock(&priv->mbox_lock);
+	priv->mbox_ready = false;
+	mutex_unlock(&priv->mbox_lock);
+}
+
+/*
  * Query the running firmware build string over the mailbox (GET_IMAGE_INFO,
  * cmd 0x1010002).  Zero-payload, no config required -- this is the first real
  * mailbox round-trip and proves the command path works.
@@ -3395,7 +3408,7 @@ static int mxl371x_reinit(struct phy_device *phydev)
 	 * transient glitch does not leave MoCA torn down. */
 	for (attempt = 0; attempt < 2; attempt++) {
 		priv->fw_loaded = false;
-		priv->mbox_ready = false;
+		mxl371x_mbox_down(priv);
 		ret = mxl371x_load_firmware(phydev, true);
 		if (ret == 0 && priv->mbox_ready)
 			break;
@@ -3604,7 +3617,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 		dev_warn(dev, "Firmware start attempt %d failed (%d)\n",
 			 attempt + 1, ret);
 		priv->fw_loaded = false;
-		priv->mbox_ready = false;
+		mxl371x_mbox_down(priv);
 	}
 	if (ret < 0)
 		dev_warn(dev, "Firmware not confirmed running (%d); MoCA management unavailable, link may still work\n",
