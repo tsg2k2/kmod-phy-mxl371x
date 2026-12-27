@@ -410,6 +410,7 @@ struct mxl371x_priv {
 	struct work_struct fw_work;
 	bool warm_boot;
 	bool bringup_done;		/* fw_work has run: the status poll may */
+	bool fw_missing;		/* no firmware file: retrying is pointless */
 	bool security_enabled;
 	const char *fw_name;
 	char soc_version[64];
@@ -1028,6 +1029,15 @@ static void mxl371x_stats_poll_work(struct work_struct *work)
 			schedule_delayed_work(&priv->recover_work, 0);
 			return;
 		}
+	} else if (priv->cfg_ready && !priv->fw_missing) {
+		/*
+		 * The firmware is not running: it did not start at boot, or a
+		 * re-init failed.  Nothing else would start it again, so retry
+		 * later; the re-init restarts this poll.
+		 */
+		schedule_delayed_work(&priv->recover_work,
+				      MXL_MOCA_RECOVER_RETRY);
+		return;
 	}
 
 	/* DIAG: track the host-interface mode register; log only when it
@@ -3057,9 +3067,11 @@ out:
 /*
  * Load the config blobs once and retain private copies so the boot config can
  * be repacked and re-sent later (live reconfiguration).  The GUID is derived
- * once here; clink stays editable in place via the moca_cfg_* attrs.
+ * once here; clink stays editable in place via the moca_cfg_* attrs.  This
+ * does not need the SoC: with the blobs retained a re-init can bring up a
+ * firmware that failed to start.
  */
-static int mxl371x_send_config(struct phy_device *phydev)
+static int mxl371x_load_blobs(struct phy_device *phydev)
 {
 	struct mxl371x_priv *priv = phydev->priv;
 	struct device *dev = &phydev->mdio.dev;
@@ -3104,8 +3116,7 @@ static int mxl371x_send_config(struct phy_device *phydev)
 
 	mxl371x_derive_guid(phydev, &priv->cfg_guid_hi, &priv->cfg_guid_lo);
 	priv->cfg_ready = true;
-
-	ret = mxl371x_apply_config(phydev);
+	ret = 0;
 
 release:
 	for (i = 0; i < ARRAY_SIZE(mxl371x_blob_names); i++) {
@@ -3149,6 +3160,7 @@ static int mxl371x_load_firmware(struct phy_device *phydev, bool force)
 	dev_info(dev, "Loading firmware %s...\n", priv->fw_name);
 
 	ret = request_firmware(&fw, priv->fw_name, dev);
+	priv->fw_missing = ret == -ENOENT;
 	if (ret) {
 		dev_err(dev, "Failed to load firmware: %d\n", ret);
 		return ret;
@@ -3562,17 +3574,35 @@ static void mxl371x_fw_work(struct work_struct *work)
 	struct mxl371x_priv *priv = container_of(work, struct mxl371x_priv, fw_work);
 	struct phy_device *phydev = priv->phydev;
 	struct device *dev = &phydev->mdio.dev;
-	int ret;
+	int ret, attempt;
 
 	mutex_lock(&priv->apply_lock);
 
 	/*
-	 * Load firmware (skipped if already running).  A failure here is not
-	 * fatal: the SGMII/HSGMII backhaul link can still come up without the
-	 * MoCA management firmware, so log honestly and continue.
-	 * priv->fw_loaded reflects the real state.
+	 * The config blobs first, whatever the SoC does below: a re-init needs
+	 * them, and it is the re-init that retries a firmware that did not
+	 * start.
 	 */
-	ret = mxl371x_load_firmware(phydev, false);
+	if (!priv->cfg_ready && mxl371x_load_blobs(phydev) < 0)
+		dev_warn(dev, "MoCA config blobs not loaded; link will stay down\n");
+
+	/*
+	 * Load firmware (skipped if already running).  The boot path can
+	 * occasionally fail to start the CPU: try a second time right away,
+	 * then leave it to the status poll, which retries through the re-init.
+	 * A failure here is not fatal: the SGMII/HSGMII backhaul link can still
+	 * come up without the MoCA management firmware, so log honestly and
+	 * continue.  priv->fw_loaded reflects the real state.
+	 */
+	for (attempt = 0; attempt < 2; attempt++) {
+		ret = mxl371x_load_firmware(phydev, attempt > 0);
+		if ((ret == 0 && priv->mbox_ready) || priv->fw_missing)
+			break;
+		dev_warn(dev, "Firmware start attempt %d failed (%d)\n",
+			 attempt + 1, ret);
+		priv->fw_loaded = false;
+		priv->mbox_ready = false;
+	}
 	if (ret < 0)
 		dev_warn(dev, "Firmware not confirmed running (%d); MoCA management unavailable, link may still work\n",
 			 ret);
@@ -3583,7 +3613,7 @@ static void mxl371x_fw_work(struct work_struct *work)
 	 * firmware boots unconfigured and the coax link stays down.
 	 */
 	if (priv->fw_loaded && priv->mbox_ready) {
-		if (mxl371x_send_config(phydev) < 0)
+		if (mxl371x_apply_config(phydev) < 0)
 			dev_warn(dev, "MoCA boot config not applied; link may stay down\n");
 
 		mxl371x_read_moca_status(phydev);
