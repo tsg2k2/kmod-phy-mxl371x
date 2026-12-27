@@ -430,6 +430,15 @@ struct mxl371x_priv {
 	bool init_once;			/* sysfs group and hwmon exist */
 	bool brought_up;		/* fw_work has run at least once */
 	bool fw_missing;		/* no firmware file: retrying is pointless */
+	/*
+	 * The SoC is a node on the coax only while the interface is up.
+	 * started is what the interface wants, coax_work makes it so.
+	 */
+	struct delayed_work coax_work;
+	bool started;			/* the interface is up */
+	bool joined;			/* boot config sent: the SoC joins the coax */
+	bool soc_off;			/* held in reset, the interface is down */
+	bool cfg_stale;			/* config edited since it was sent */
 	bool security_enabled;
 	const char *fw_name;
 	char soc_version[64];
@@ -983,6 +992,9 @@ static int mxl371x_read_moca_status(struct phy_device *phydev)
  */
 #define MXL_MOCA_SOC_FAIL_LIMIT		3
 #define MXL_MOCA_RECOVER_RETRY		(60 * HZ)
+/* How long an interface is down before the SoC leaves the coax. */
+#define MXL_MOCA_LEAVE_DELAY		(10 * HZ)
+
 static bool mxl371x_check_soc_health(struct phy_device *phydev)
 {
 	struct mxl371x_priv *priv = phydev->priv;
@@ -1644,6 +1656,8 @@ static ssize_t moca_soc_health_show(struct device *dev,
 {
 	struct mxl371x_priv *priv = to_phy_device(dev)->priv;
 
+	if (!READ_ONCE(priv->started) && !READ_ONCE(priv->joined))
+		return sprintf(buf, "off\n");
 	if (priv->soc_healthy)
 		return sprintf(buf, "ok\n");
 	return sprintf(buf, "fault (%d fails)\n", priv->soc_fail_count);
@@ -2435,6 +2449,10 @@ static ssize_t moca_frame_drops_show(struct device *dev,
 	u32 rsp[MXL_EPHY_STATS_WORDS], req = 0;
 	u64 drops;
 	int ret;
+
+	/* The firmware answers only once it has its configuration. */
+	if (!READ_ONCE(priv->joined))
+		return -ENODEV;
 
 	mutex_lock(&priv->attr_lock);
 	if (!mxl371x_cached_fresh(&priv->drops_c, MXL_MOCA_ATTR_MAX_AGE)) {
@@ -3483,18 +3501,18 @@ release_fw:
  * cfg_lock is taken only briefly (inside apply_config) to snapshot the config,
  * so it is not held across the multi-second firmware reload.
  */
-static int mxl371x_reinit(struct phy_device *phydev)
+static int __mxl371x_reinit(struct phy_device *phydev)
 {
 	struct mxl371x_priv *priv = phydev->priv;
 	struct device *dev = &phydev->mdio.dev;
 	int ret = -EIO, attempt;
 
-	/* cfg_ready latches true once at probe and is never cleared. */
-	if (!priv->cfg_ready)
-		return -ENODEV;
-
-	mutex_lock(&priv->apply_lock);
+	lockdep_assert_held(&priv->apply_lock);
 	dev_info(dev, "Applying MoCA config: re-initialising SoC\n");
+	priv->joined = false;
+	priv->soc_off = false;
+	/* Cleared before the config is read, so a later edit marks it again. */
+	priv->cfg_stale = false;
 
 	/* Quiesce the status poll so it does not race the re-init mailbox use. */
 	cancel_delayed_work_sync(&priv->stats_poll);
@@ -3525,8 +3543,10 @@ static int mxl371x_reinit(struct phy_device *phydev)
 	}
 
 	ret = mxl371x_apply_config(phydev);
-	if (ret == 0)
+	if (ret == 0) {
+		priv->joined = true;
 		mxl371x_read_moca_status(phydev);
+	}
 
 out:
 	/*
@@ -3538,8 +3558,94 @@ out:
 		dev_err(dev, "SGMII configuration failed after the re-init\n");
 
 	schedule_delayed_work(&priv->stats_poll, HZ);
+	return ret;
+}
+
+static int mxl371x_reinit(struct phy_device *phydev)
+{
+	struct mxl371x_priv *priv = phydev->priv;
+	int ret = 0;
+
+	/* cfg_ready latches true once at probe and is never cleared. */
+	if (!priv->cfg_ready)
+		return -ENODEV;
+
+	mutex_lock(&priv->apply_lock);
+	if (priv->started) {
+		ret = __mxl371x_reinit(phydev);
+	} else {
+		/* Off the coax, or about to be: the next ifup sends the config. */
+		priv->cfg_stale = true;
+		dev_info(&phydev->mdio.dev,
+			 "Interface down: the MoCA config applies at the next ifup\n");
+	}
 	mutex_unlock(&priv->apply_lock);
 	return ret;
+}
+
+/*
+ * Follow the interface: join the coax when it is up, leave when it is down.
+ * phylib starts and stops a PHY under locks the RTNL holders wait for, and a
+ * join takes seconds, hence a work item. It looks at what is wanted now, not
+ * at what queued it.
+ */
+static void mxl371x_coax_work(struct work_struct *work)
+{
+	struct mxl371x_priv *priv = container_of(work, struct mxl371x_priv,
+						 coax_work.work);
+	struct phy_device *phydev = priv->phydev;
+	struct device *dev = &phydev->mdio.dev;
+
+	mutex_lock(&priv->apply_lock);
+
+	/* The bring-up is still to run, and looks at started itself. */
+	if (!priv->bringup_done)
+		goto out;
+
+	if (priv->started) {
+		if (priv->joined && !priv->cfg_stale)
+			goto out;
+
+		cancel_delayed_work_sync(&priv->stats_poll);
+		if (priv->joined || !priv->fw_loaded || !priv->mbox_ready) {
+			/* Without the config blobs there is nothing to send. */
+			if (priv->cfg_ready)
+				__mxl371x_reinit(phydev);
+			goto out;
+		}
+
+		/* The first ifup: the firmware runs and waits for its config. */
+		priv->cfg_stale = false;
+		if (mxl371x_apply_config(phydev) < 0) {
+			dev_warn(dev, "MoCA boot config not applied; trying again later\n");
+			schedule_delayed_work(&priv->recover_work,
+					      MXL_MOCA_RECOVER_RETRY);
+		} else {
+			priv->joined = true;
+			mxl371x_read_moca_status(phydev);
+		}
+		schedule_delayed_work(&priv->stats_poll, HZ);
+	} else if (!priv->soc_off) {
+		dev_info(dev, "Interface down: leaving the coax\n");
+		cancel_delayed_work_sync(&priv->stats_poll);
+		priv->link_status = MOCA_LINK_DOWN;
+		priv->active_nodes = 0;
+		priv->joined = false;
+		priv->fw_loaded = false;
+		mxl371x_mbox_down(priv);
+		/*
+		 * The software reset stops the firmware on a board without a
+		 * reset line; with one the SoC is held in reset.
+		 */
+		if (mxl371x_write_mem32(phydev, MXL371X_SOC_SWRESET_REG,
+					MXL371X_SOC_SWRESET_VAL) < 0)
+			dev_warn(dev, "SoC software reset failed\n");
+		phy_device_reset(phydev, 1);
+		priv->soc_off = true;
+	}
+
+out:
+	mutex_unlock(&priv->apply_lock);
 }
 
 /* Detect current SGMII/HSGMII configuration from hardware */
@@ -3731,6 +3837,9 @@ static void mxl371x_fw_work(struct work_struct *work)
 	if (!priv->cfg_ready && mxl371x_load_blobs(phydev) < 0)
 		dev_warn(dev, "MoCA config blobs not loaded; link will stay down\n");
 
+	priv->joined = false;
+	priv->soc_off = false;
+
 	/*
 	 * Load firmware.  The boot path can
 	 * occasionally fail to start the CPU: try a second time right away,
@@ -3755,11 +3864,16 @@ static void mxl371x_fw_work(struct work_struct *work)
 	/*
 	 * Push the boot configuration (band plan, power maps, GUID) and admit
 	 * the node to the MoCA network over the mailbox.  Without this the
-	 * firmware boots unconfigured and the coax link stays down.
+	 * firmware boots unconfigured and the coax link stays down, which is
+	 * what an interface that is not up gets: coax_work sends the
+	 * configuration when it comes up.
 	 */
-	if (priv->fw_loaded && priv->mbox_ready) {
+	if (priv->fw_loaded && priv->mbox_ready && priv->started) {
+		priv->cfg_stale = false;
 		if (mxl371x_apply_config(phydev) < 0)
 			dev_warn(dev, "MoCA boot config not applied; link may stay down\n");
+		else
+			priv->joined = true;
 
 		mxl371x_read_moca_status(phydev);
 	}
@@ -3771,10 +3885,11 @@ host_if:
 	if (ret < 0)
 		dev_err(dev, "SGMII configuration failed: %d\n", ret);
 
-	/* Start statistics polling */
+	/* Start statistics polling; with the interface down there is no link. */
 	priv->brought_up = true;
 	priv->bringup_done = true;
-	schedule_delayed_work(&priv->stats_poll, HZ);
+	if (priv->started)
+		schedule_delayed_work(&priv->stats_poll, HZ);
 
 	dev_info(dev, "MoCA PHY initialized (%s boot, MoCA v%u.%u, %uMbps)\n",
 		 priv->warm_boot ? "warm" : "cold",
@@ -3851,6 +3966,7 @@ static int mxl371x_probe(struct phy_device *phydev)
 	mutex_init(&priv->attr_lock);
 	INIT_DELAYED_WORK(&priv->stats_poll, mxl371x_stats_poll_work);
 	INIT_DELAYED_WORK(&priv->recover_work, mxl371x_recover_work);
+	INIT_DELAYED_WORK(&priv->coax_work, mxl371x_coax_work);
 	INIT_WORK(&priv->fw_work, mxl371x_fw_work);
 	mutex_init(&priv->rates_lock);
 	return 0;
@@ -3870,6 +3986,7 @@ static void mxl371x_remove(struct phy_device *phydev)
 	 */
 	if (priv->init_once)
 		sysfs_remove_group(&phydev->mdio.dev.kobj, &mxl371x_attr_group);
+	disable_delayed_work_sync(&priv->coax_work);
 	disable_work_sync(&priv->fw_work);
 	disable_delayed_work_sync(&priv->recover_work);
 	disable_delayed_work_sync(&priv->stats_poll);
@@ -3909,6 +4026,18 @@ static int mxl371x_read_status(struct phy_device *phydev)
 
 static int mxl371x_config_aneg(struct phy_device *phydev)
 {
+	struct mxl371x_priv *priv = phydev->priv;
+
+	/*
+	 * phylib gets here once the interface is up, not when the PHY is only
+	 * attached (resume is called for both).
+	 */
+	if (!priv->started) {
+		priv->started = true;
+		cancel_delayed_work(&priv->coax_work);
+		schedule_delayed_work(&priv->coax_work, 0);
+	}
+
 	phydev->autoneg = AUTONEG_DISABLE;
 	phydev->duplex = DUPLEX_FULL;
 	return 0;
@@ -3928,6 +4057,16 @@ static int mxl371x_suspend(struct phy_device *phydev)
 		disable_delayed_work_sync(&priv->stats_poll);
 		priv->suspended = true;
 	}
+
+	/*
+	 * Not at once: a network restart takes the interface down and up again,
+	 * and a rejoin costs seconds and disturbs the other nodes.
+	 */
+	if (priv->started) {
+		priv->started = false;
+		cancel_delayed_work(&priv->coax_work);
+		schedule_delayed_work(&priv->coax_work, MXL_MOCA_LEAVE_DELAY);
+	}
 	return genphy_suspend(phydev);
 }
 
@@ -3936,10 +4075,9 @@ static int mxl371x_resume(struct phy_device *phydev)
 	struct mxl371x_priv *priv = phydev->priv;
 
 	/*
-	 * A PHY suspend/resume does NOT reset the MoCA SoC -- the firmware keeps
-	 * running across it -- so fw_loaded must NOT be cleared here.  Clearing
-	 * it (and never reloading, since config_init does not re-run on resume)
-	 * silently wedged the status poll after the first phylink resume.
+	 * A PHY suspend/resume does NOT by itself reset the MoCA SoC, so
+	 * fw_loaded must NOT be cleared here.  coax_work clears it when it takes
+	 * the SoC off the coax, and loads the firmware again afterwards.
 	 *
 	 * phylib also resumes the PHY right after config_init, while fw_work
 	 * is still bringing the SoC up: the poll must stay out of the mailbox
@@ -3950,7 +4088,7 @@ static int mxl371x_resume(struct phy_device *phydev)
 		enable_delayed_work(&priv->stats_poll);
 		priv->suspended = false;
 	}
-	if (priv->bringup_done)
+	if (priv->bringup_done && priv->joined)
 		schedule_delayed_work(&priv->stats_poll, HZ);
 	return genphy_resume(phydev);
 }
